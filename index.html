@@ -1,0 +1,997 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Battleship vs AI</title>
+  <style>
+    :root {
+      --cell-size: clamp(24px, 6vw, 34px);
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #f4f7fb;
+      color: #222;
+      margin: 0;
+      padding: 16px;
+      text-align: center;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.5rem; }
+    #status {
+      font-weight: 600;
+      margin: 8px 0 16px;
+      min-height: 1.5em;
+    }
+    #controls { margin-bottom: 16px; }
+    button {
+      font-size: 1em;
+      padding: 8px 16px;
+      margin: 0 6px;
+      cursor: pointer;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      background: #fff;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .boards {
+      display: flex;
+      justify-content: center;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+    .board-panel {
+      flex: 1 1 340px;
+      max-width: 100%;
+    }
+    .board-panel h2 { margin: 12px 0 6px; font-size: 1.1rem; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(11, var(--cell-size));
+      gap: 2px;
+      justify-content: center;
+      margin: 0 auto;
+      background: #333;
+      padding: 2px;
+      border-radius: 4px;
+      width: fit-content;
+    }
+    .header-cell, .cell {
+      width: var(--cell-size);
+      height: var(--cell-size);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: calc(var(--cell-size) * 0.5);
+      font-weight: 700;
+      user-select: none;
+    }
+    .header-cell {
+      background: #e0e0e0;
+      color: #555;
+    }
+    .cell {
+      background: #7bb3f0;
+      cursor: default;
+    }
+    .enemy-grid .cell.untried { cursor: crosshair; }
+    .cell:hover { opacity: 0.9; }
+    .cell.untried { background: #7bb3f0; color: #fff; }
+    .cell.miss { background: #fff; color: #333; }
+    .cell.hit { background: #ff4d4d; color: #fff; }
+    .cell.sunk { background: #b30000; color: #fff; }
+    .cell.own-ship { background: #555; color: #fff; }
+    .cell.ship-revealed { background: #888; color: #fff; }
+    .fleet ul {
+      list-style: none;
+      padding: 0;
+      margin: 8px 0 0;
+    }
+    .fleet li {
+      display: inline-block;
+      margin: 4px 8px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: #e0e0e0;
+    }
+    .fleet li.sunk {
+      text-decoration: line-through;
+      background: #ffb3b3;
+    }
+    #testPanel {
+      display: none;
+      margin-top: 20px;
+      text-align: left;
+      max-width: 800px;
+      margin-left: auto;
+      margin-right: auto;
+    }
+    #testOutput {
+      background: #fff;
+      border: 1px solid #ccc;
+      padding: 12px;
+      font-family: monospace;
+      white-space: pre-wrap;
+      min-height: 120px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Battleship vs AI</h1>
+  <div id="status">Your turn — click a cell on the enemy grid to fire.</div>
+  <div id="controls">
+    <button id="rerandomizeBtn">Re-randomize fleet</button>
+    <button id="newGameBtn">New game</button>
+  </div>
+
+  <div class="boards">
+    <div class="board-panel">
+      <h2>Your fleet</h2>
+      <div id="playerGrid" class="grid"></div>
+      <div id="playerFleet" class="fleet"></div>
+    </div>
+    <div class="board-panel">
+      <h2>Enemy fleet</h2>
+      <div id="enemyGrid" class="grid enemy-grid"></div>
+      <div id="enemyFleet" class="fleet"></div>
+    </div>
+  </div>
+
+  <div id="testPanel">
+    <h2>Automated tests</h2>
+    <button id="runTestsBtn">Run tests</button>
+    <pre id="testOutput"></pre>
+  </div>
+
+  <script>
+    'use strict';
+
+    // ===================== constants =====================
+    const BOARD_SIZE = 10;
+    const ROWS = ['A','B','C','D','E','F','G','H','I','J'];
+    const SHIPS = [
+      { name: 'Carrier', length: 5 },
+      { name: 'Battleship', length: 4 },
+      { name: 'Cruiser', length: 3 },
+      { name: 'Submarine', length: 3 },
+      { name: 'Destroyer', length: 2 }
+    ];
+
+    // ===================== state =====================
+    let playerGrid = [];
+    let enemyGrid = [];
+    let playerShips = [];
+    let enemyShips = [];
+    let playerShots = new Set();
+    let aiShots = new Set();
+    let aiHits = new Set();      // unresolved AI hit cells (strings r,c)
+    let aiLastHit = null;
+    let aiTargetQueue = [];      // candidate cells for the AI in target mode
+    let playerTurn = true;
+    let gameOver = false;
+    let gameStarted = false;
+    let revealEnemy = false;
+
+    // ===================== DOM refs =====================
+    let playerGridEl, enemyGridEl, playerFleetEl, enemyFleetEl, statusEl;
+    let rerandomizeBtn, newGameBtn;
+
+    // ===================== setup / reset =====================
+    function initGame() {
+      resetState();
+      rerandomizeBtn.addEventListener('click', rerandomizeFleet);
+      newGameBtn.addEventListener('click', newGame);
+      if (location.search.includes('test')) {
+        document.getElementById('testPanel').style.display = 'block';
+        document.getElementById('runTestsBtn').addEventListener('click', runAutomatedTests);
+      }
+      render();
+    }
+
+    function resetState() {
+      const p = placeShipsRandomly();
+      playerGrid = p.grid;
+      playerShips = p.ships;
+      const e = placeShipsRandomly();
+      enemyGrid = e.grid;
+      enemyShips = e.ships;
+      playerShots = new Set();
+      aiShots = new Set();
+      aiHits = new Set();
+      aiLastHit = null;
+      aiTargetQueue = [];
+      playerTurn = true;
+      gameOver = false;
+      gameStarted = false;
+      revealEnemy = false;
+      rerandomizeBtn.disabled = false;
+      setStatus('Your turn — click a cell on the enemy grid to fire.');
+    }
+
+    // ===================== placement =====================
+    function createEmptyGrid() {
+      const grid = [];
+      for (let r = 0; r < BOARD_SIZE; r++) {
+        grid[r] = [];
+        for (let c = 0; c < BOARD_SIZE; c++) {
+          grid[r][c] = null;
+        }
+      }
+      return grid;
+    }
+
+    function placeShipsRandomly() {
+      const grid = createEmptyGrid();
+      const ships = [];
+      for (let i = 0; i < SHIPS.length; i++) {
+        const template = SHIPS[i];
+        let placed = false;
+        while (!placed) {
+          const vertical = Math.random() < 0.5;
+          const len = template.length;
+          const maxRow = vertical ? BOARD_SIZE - len : BOARD_SIZE - 1;
+          const maxCol = vertical ? BOARD_SIZE - 1 : BOARD_SIZE - len;
+          const r = Math.floor(Math.random() * (maxRow + 1));
+          const c = Math.floor(Math.random() * (maxCol + 1));
+          const cells = [];
+          for (let k = 0; k < len; k++) {
+            cells.push({ r: vertical ? r + k : r, c: vertical ? c : c + k });
+          }
+          if (canPlaceCells(grid, cells)) {
+            const ship = { id: i, name: template.name, length: len, cells: cells, hits: 0, sunk: false };
+            placeShipCells(grid, ship, cells);
+            ships.push(ship);
+            placed = true;
+          }
+        }
+      }
+      return { grid, ships };
+    }
+
+    function canPlaceCells(grid, cells) {
+      for (const cell of cells) {
+        if (cell.r < 0 || cell.r >= BOARD_SIZE || cell.c < 0 || cell.c >= BOARD_SIZE) return false;
+        if (grid[cell.r][cell.c] !== null) return false;
+      }
+      return true;
+    }
+
+    function placeShipCells(grid, ship, cells) {
+      for (const cell of cells) {
+        grid[cell.r][cell.c] = ship.id;
+      }
+    }
+
+    // ===================== coordinate helpers =====================
+    function coordKey(r, c) {
+      return r + ',' + c;
+    }
+
+    function keyToRC(key) {
+      const parts = key.split(',');
+      return { r: parseInt(parts[0], 10), c: parseInt(parts[1], 10) };
+    }
+
+    function formatCoord(r, c) {
+      return ROWS[r] + (c + 1);
+    }
+
+    function getNeighbors4(r, c) {
+      const result = [];
+      if (r > 0) result.push({ r: r - 1, c: c });
+      if (r < BOARD_SIZE - 1) result.push({ r: r + 1, c: c });
+      if (c > 0) result.push({ r: r, c: c - 1 });
+      if (c < BOARD_SIZE - 1) result.push({ r: r, c: c + 1 });
+      return result;
+    }
+
+    function shuffle(arr) {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+      }
+      return arr;
+    }
+
+    // ===================== firing logic =====================
+    function fireAt(grid, ships, shots, r, c) {
+      if (r < 0 || r >= BOARD_SIZE || c < 0 || c >= BOARD_SIZE) return null;
+      const key = coordKey(r, c);
+      if (shots.has(key)) return null;
+      shots.add(key);
+      const shipId = grid[r][c];
+      if (shipId == null) {
+        return { type: 'miss' };
+      }
+      const ship = ships[shipId];
+      ship.hits += 1;
+      if (ship.hits === ship.length) {
+        ship.sunk = true;
+        return { type: 'sunk', ship: ship, shipCells: ship.cells };
+      }
+      return { type: 'hit', ship: ship };
+    }
+
+    function isFleetDestroyed(ships) {
+      return ships.every(s => s.sunk);
+    }
+
+    function totalHitCells(ships) {
+      return ships.reduce((sum, s) => sum + s.hits, 0);
+    }
+
+    // ===================== player actions =====================
+    function playerFire(r, c) {
+      if (gameOver || !playerTurn || playerShots.has(coordKey(r, c))) return false;
+      gameStarted = true;
+      rerandomizeBtn.disabled = true;
+
+      const result = fireAt(enemyGrid, enemyShips, playerShots, r, c);
+      if (!result) return false;
+
+      render();
+      if (result.type === 'miss') {
+        setStatus('You fired ' + formatCoord(r, c) + ': MISS. AI\'s turn.');
+      } else if (result.type === 'hit') {
+        setStatus('You fired ' + formatCoord(r, c) + ': HIT the enemy ' + result.ship.name + '. AI\'s turn.');
+      } else if (result.type === 'sunk') {
+        setStatus('You SANK the enemy ' + result.ship.name + '! AI\'s turn.');
+      }
+
+      if (isFleetDestroyed(enemyShips)) {
+        endGame('player');
+        return true;
+      }
+
+      playerTurn = false;
+      setTimeout(aiTurn, 300 + Math.random() * 300);
+      return true;
+    }
+
+    function rerandomizeFleet() {
+      if (gameStarted || gameOver) return;
+      const p = placeShipsRandomly();
+      playerGrid = p.grid;
+      playerShips = p.ships;
+      const e = placeShipsRandomly();
+      enemyGrid = e.grid;
+      enemyShips = e.ships;
+      playerShots = new Set();
+      aiShots = new Set();
+      aiHits = new Set();
+      aiLastHit = null;
+      aiTargetQueue = [];
+      playerTurn = true;
+      render();
+      setStatus('Your fleet has been re-randomized. Your turn.');
+    }
+
+    function newGame() {
+      resetState();
+      render();
+    }
+
+    function endGame(winner) {
+      gameOver = true;
+      playerTurn = false;
+      revealEnemy = true;
+      render();
+      if (winner === 'player') {
+        setStatus('You win! All enemy ships have been sunk.');
+      } else {
+        setStatus('AI wins! Your fleet has been destroyed.');
+      }
+    }
+
+    // ===================== AI targeting =====================
+    function aiTurn() {
+      if (gameOver) return;
+      const target = aiChooseTarget();
+      if (!target) return;
+
+      const result = fireAt(playerGrid, playerShips, aiShots, target.r, target.c);
+      if (!result) return;
+
+      if (result.type === 'hit') {
+        aiRegisterHit(target.r, target.c);
+        setStatus('AI fired ' + formatCoord(target.r, target.c) + ': HIT your ' + result.ship.name + '. Your turn.');
+      } else if (result.type === 'sunk') {
+        aiRegisterHit(target.r, target.c);
+        aiRegisterSunk(result.ship);
+        setStatus('AI SANK your ' + result.ship.name + '! Your turn.');
+      } else {
+        setStatus('AI fired ' + formatCoord(target.r, target.c) + ': MISS. Your turn.');
+      }
+
+      render();
+
+      if (isFleetDestroyed(playerShips)) {
+        endGame('ai');
+        return;
+      }
+
+      playerTurn = true;
+    }
+
+    function aiChooseTarget() {
+      // prefer current target queue, filtering out already-fired cells
+      while (aiTargetQueue.length > 0) {
+        const cand = aiTargetQueue.shift();
+        if (!aiShots.has(coordKey(cand.r, cand.c))) {
+          return cand;
+        }
+      }
+
+      // recompute from unresolved hits if any
+      if (aiHits.size > 0) {
+        recomputeAITargets();
+        while (aiTargetQueue.length > 0) {
+          const cand = aiTargetQueue.shift();
+          if (!aiShots.has(coordKey(cand.r, cand.c))) {
+            return cand;
+          }
+        }
+      }
+
+      // hunt mode: random untried cell
+      const available = [];
+      for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+          if (!aiShots.has(coordKey(r, c))) available.push({ r: r, c: c });
+        }
+      }
+      if (available.length === 0) return null;
+      return available[Math.floor(Math.random() * available.length)];
+    }
+
+    function aiRegisterHit(r, c) {
+      const key = coordKey(r, c);
+      aiHits.add(key);
+      aiLastHit = { r: r, c: c };
+      recomputeAITargets();
+    }
+
+    function aiRegisterSunk(ship) {
+      for (const cell of ship.cells) {
+        aiHits.delete(coordKey(cell.r, cell.c));
+      }
+      if (aiHits.size > 0) {
+        const firstKey = aiHits.values().next().value;
+        aiLastHit = keyToRC(firstKey);
+      } else {
+        aiLastHit = null;
+      }
+      recomputeAITargets();
+    }
+
+    function recomputeAITargets() {
+      aiTargetQueue = [];
+      if (aiHits.size === 0) return;
+
+      const components = getConnectedComponents(aiHits);
+      // prefer the component containing the most recent hit
+      let primary = null;
+      const others = [];
+      if (aiLastHit) {
+        const lastKey = coordKey(aiLastHit.r, aiLastHit.c);
+        for (const comp of components) {
+          const keySet = new Set(comp.map(cell => coordKey(cell.r, cell.c)));
+          if (keySet.has(lastKey)) primary = comp;
+          else others.push(comp);
+        }
+      }
+      if (!primary && components.length > 0) {
+        primary = components[0];
+        others.length = 0;
+        for (let i = 1; i < components.length; i++) others.push(components[i]);
+      }
+
+      if (primary) {
+        const cands = generateComponentCandidates(primary);
+        shuffle(cands);
+        aiTargetQueue.push.apply(aiTargetQueue, cands);
+      }
+      for (const comp of others) {
+        const cands = generateComponentCandidates(comp);
+        shuffle(cands);
+        aiTargetQueue.push.apply(aiTargetQueue, cands);
+      }
+    }
+
+    function getConnectedComponents(hitSet) {
+      const remaining = new Set(hitSet);
+      const components = [];
+      while (remaining.size > 0) {
+        const startKey = remaining.values().next().value;
+        const start = keyToRC(startKey);
+        const stack = [start];
+        const comp = [];
+        remaining.delete(startKey);
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          comp.push(cur);
+          for (const n of getNeighbors4(cur.r, cur.c)) {
+            const k = coordKey(n.r, n.c);
+            if (remaining.has(k)) {
+              remaining.delete(k);
+              stack.push(n);
+            }
+          }
+        }
+        components.push(comp);
+      }
+      return components;
+    }
+
+    function generateComponentCandidates(comp) {
+      const candidates = [];
+      if (comp.length === 1) {
+        for (const n of getNeighbors4(comp[0].r, comp[0].c)) {
+          if (!aiShots.has(coordKey(n.r, n.c))) candidates.push(n);
+        }
+        return candidates;
+      }
+
+      const rows = comp.map(c => c.r);
+      const cols = comp.map(c => c.c);
+      const sameRow = rows.every(r => r === rows[0]);
+      const sameCol = cols.every(c => c === cols[0]);
+
+      if (sameRow) {
+        const r = rows[0];
+        const minC = Math.min.apply(null, cols);
+        const maxC = Math.max.apply(null, cols);
+        candidates.push({ r: r, c: minC - 1 });
+        candidates.push({ r: r, c: maxC + 1 });
+      } else if (sameCol) {
+        const c = cols[0];
+        const minR = Math.min.apply(null, rows);
+        const maxR = Math.max.apply(null, rows);
+        candidates.push({ r: minR - 1, c: c });
+        candidates.push({ r: maxR + 1, c: c });
+      } else {
+        // bent component (touching ships) — target around every unresolved hit
+        for (const cell of comp) {
+          for (const n of getNeighbors4(cell.r, cell.c)) {
+            if (!aiShots.has(coordKey(n.r, n.c))) candidates.push(n);
+          }
+        }
+      }
+
+      const seen = new Set();
+      const result = [];
+      for (const n of candidates) {
+        if (n.r >= 0 && n.r < BOARD_SIZE && n.c >= 0 && n.c < BOARD_SIZE) {
+          const k = coordKey(n.r, n.c);
+          if (!seen.has(k)) {
+            seen.add(k);
+            result.push(n);
+          }
+        }
+      }
+      return result;
+    }
+
+    // ===================== rendering =====================
+    function render() {
+      renderGrid(playerGridEl, playerGrid, playerShips, aiShots, true, false);
+      renderGrid(enemyGridEl, enemyGrid, enemyShips, playerShots, false, revealEnemy);
+      renderFleet(playerFleetEl, playerShips);
+      renderFleet(enemyFleetEl, enemyShips);
+    }
+
+    function renderGrid(gridEl, grid, ships, shots, isPlayer, reveal) {
+      gridEl.innerHTML = '';
+      // top-left empty header
+      gridEl.appendChild(document.createElement('div')).className = 'header-cell';
+      for (let c = 0; c < BOARD_SIZE; c++) {
+        const header = document.createElement('div');
+        header.className = 'header-cell';
+        header.textContent = c + 1;
+        gridEl.appendChild(header);
+      }
+      for (let r = 0; r < BOARD_SIZE; r++) {
+        const rowHeader = document.createElement('div');
+        rowHeader.className = 'header-cell';
+        rowHeader.textContent = ROWS[r];
+        gridEl.appendChild(rowHeader);
+        for (let c = 0; c < BOARD_SIZE; c++) {
+          const cell = document.createElement('div');
+          cell.className = 'cell';
+          const key = coordKey(r, c);
+          const fired = shots.has(key);
+          const shipId = grid[r][c];
+          const ship = shipId != null ? ships[shipId] : null;
+
+          if (fired) {
+            if (ship) {
+              if (ship.sunk) {
+                cell.classList.add('sunk');
+                cell.textContent = 'X';
+              } else {
+                cell.classList.add('hit');
+                cell.textContent = 'x';
+              }
+            } else {
+              cell.classList.add('miss');
+              cell.textContent = '·';
+            }
+          } else {
+            if (isPlayer && ship) {
+              cell.classList.add('own-ship');
+              cell.textContent = '■';
+            } else if (reveal && ship) {
+              cell.classList.add('ship-revealed');
+              cell.textContent = '■';
+            } else {
+              cell.classList.add('untried');
+            }
+          }
+
+          if (!isPlayer && !fired && !gameOver) {
+            cell.addEventListener('click', function() { playerFire(r, c); });
+          }
+          gridEl.appendChild(cell);
+        }
+      }
+    }
+
+    function renderFleet(fleetEl, ships) {
+      fleetEl.innerHTML = '';
+      const ul = document.createElement('ul');
+      for (const ship of ships) {
+        const li = document.createElement('li');
+        li.textContent = ship.name + ' (' + ship.length + ')';
+        if (ship.sunk) li.classList.add('sunk');
+        ul.appendChild(li);
+      }
+      fleetEl.appendChild(ul);
+    }
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    // ===================== automated tests =====================
+    function runAutomatedTests() {
+      const output = document.getElementById('testOutput');
+      output.textContent = 'Running tests...\n';
+
+      const results = [];
+      let pass = 0;
+      let fail = 0;
+
+      function assert(name, condition) {
+        if (condition) {
+          pass++;
+          results.push('PASS: ' + name);
+        } else {
+          fail++;
+          results.push('FAIL: ' + name);
+        }
+      }
+
+      function append(msg) {
+        results.push(msg);
+      }
+
+      // 1. placement validity across at least 20 fresh games
+      let placementOk = true;
+      for (let i = 0; i < 20; i++) {
+        const { grid, ships } = placeShipsRandomly();
+        if (ships.length !== 5) placementOk = false;
+        for (const s of ships) {
+          if (s.cells.length !== s.length) placementOk = false;
+          for (const cell of s.cells) {
+            if (cell.r < 0 || cell.r >= BOARD_SIZE || cell.c < 0 || cell.c >= BOARD_SIZE) placementOk = false;
+          }
+        }
+        const used = new Set();
+        let total = 0;
+        for (let r = 0; r < BOARD_SIZE; r++) {
+          for (let c = 0; c < BOARD_SIZE; c++) {
+            if (grid[r][c] != null) {
+              total++;
+              used.add(grid[r][c]);
+            }
+          }
+        }
+        if (total !== 17) placementOk = false;
+        if (used.size !== 5) placementOk = false;
+      }
+      assert('20 random placements legal (5 ships, 17 cells, in bounds, no overlap)', placementOk);
+
+      // 2. edge/corner placement behavior
+      (function() {
+        const tgrid = createEmptyGrid();
+        const ships = [];
+        const carrier = { id: 0, name: 'Carrier', length: 5, cells: [], hits: 0, sunk: false };
+        for (let c = 0; c < 5; c++) carrier.cells.push({ r: 0, c: c });
+        placeShipCells(tgrid, carrier, carrier.cells);
+        ships.push(carrier);
+
+        const bship = { id: 1, name: 'Battleship', length: 4, cells: [], hits: 0, sunk: false };
+        for (let r = 6; r < 10; r++) bship.cells.push({ r: r, c: 9 });
+        placeShipCells(tgrid, bship, bship.cells);
+        ships.push(bship);
+
+        const dest = { id: 2, name: 'Destroyer', length: 2, cells: [], hits: 0, sunk: false };
+        dest.cells.push({ r: 9, c: 7 });
+        dest.cells.push({ r: 9, c: 8 });
+        placeShipCells(tgrid, dest, dest.cells);
+        ships.push(dest);
+
+        const shots = new Set();
+        let sinkOk = true;
+        for (const s of ships) {
+          for (const cell of s.cells) {
+            const res = fireAt(tgrid, ships, shots, cell.r, cell.c);
+            if (!res || res.ship !== s || (res.type !== 'hit' && res.type !== 'sunk')) sinkOk = false;
+          }
+          if (!s.sunk) sinkOk = false;
+        }
+        assert('Ships on edges/corners fire, hit, and sink correctly', sinkOk);
+      })();
+
+      // 3. no duplicate shots across simulated games and AI behavior
+      const aiAdjacentCount = { attempts: 0, adjacent: 0 };
+      const aiResumesHunt = [];
+      for (let g = 0; g < 5; g++) {
+        const p = placeShipsRandomly();
+        const e = placeShipsRandomly();
+        const playerShotsSim = new Set();
+        const aiShotsSim = new Set();
+        const aiHitsSim = new Set();
+        const aiTargetQueueSim = [];
+        let aiLastHitSim = null;
+        let playerShipsSim = p.ships;
+        let enemyShipsSim = e.ships;
+        let playerGridSim = p.grid;
+        let enemyGridSim = e.grid;
+
+        const duplicateSeen = { player: false, ai: false };
+        let turn = 'player';
+        let moves = 0;
+        let winner = null;
+
+        function simFireAt(grid, ships, shots, r, c) {
+          if (r < 0 || r >= BOARD_SIZE || c < 0 || c >= BOARD_SIZE) return null;
+          const key = coordKey(r, c);
+          if (shots.has(key)) return null;
+          shots.add(key);
+          const shipId = grid[r][c];
+          if (shipId == null) return { type: 'miss' };
+          const ship = ships[shipId];
+          ship.hits += 1;
+          if (ship.hits === ship.length) {
+            ship.sunk = true;
+            return { type: 'sunk', ship: ship, shipCells: ship.cells };
+          }
+          return { type: 'hit', ship: ship };
+        }
+
+        function simChooseAiTarget() {
+          // mirror the main aiChooseTarget using provided local state
+          while (aiTargetQueueSim.length > 0) {
+            const cand = aiTargetQueueSim.shift();
+            if (!aiShotsSim.has(coordKey(cand.r, cand.c))) return cand;
+          }
+          if (aiHitsSim.size > 0) {
+            simRecomputeTargets();
+            while (aiTargetQueueSim.length > 0) {
+              const cand = aiTargetQueueSim.shift();
+              if (!aiShotsSim.has(coordKey(cand.r, cand.c))) return cand;
+            }
+          }
+          const available = [];
+          for (let r = 0; r < BOARD_SIZE; r++) {
+            for (let c = 0; c < BOARD_SIZE; c++) {
+              if (!aiShotsSim.has(coordKey(r, c))) available.push({ r: r, c: c });
+            }
+          }
+          if (available.length === 0) return null;
+          return available[Math.floor(Math.random() * available.length)];
+        }
+
+        function simRecomputeTargets() {
+          aiTargetQueueSim.length = 0;
+          if (aiHitsSim.size === 0) return;
+          const components = getConnectedComponents(aiHitsSim);
+          let primary = null;
+          const others = [];
+          if (aiLastHitSim) {
+            const lastKey = coordKey(aiLastHitSim.r, aiLastHitSim.c);
+            for (const comp of components) {
+              const keySet = new Set(comp.map(cell => coordKey(cell.r, cell.c)));
+              if (keySet.has(lastKey)) primary = comp;
+              else others.push(comp);
+            }
+          }
+          if (!primary && components.length > 0) {
+            primary = components[0];
+            for (let i = 1; i < components.length; i++) others.push(components[i]);
+          }
+
+          function addCands(comp) {
+            const cands = generateSimCandidates(comp);
+            shuffle(cands);
+            for (const cand of cands) aiTargetQueueSim.push(cand);
+          }
+          if (primary) addCands(primary);
+          for (const comp of others) addCands(comp);
+        }
+
+        function generateSimCandidates(comp) {
+          const candidates = [];
+          if (comp.length === 1) {
+            for (const n of getNeighbors4(comp[0].r, comp[0].c)) {
+              if (!aiShotsSim.has(coordKey(n.r, n.c))) candidates.push(n);
+            }
+            return candidates;
+          }
+          const rows = comp.map(c => c.r);
+          const cols = comp.map(c => c.c);
+          const sameRow = rows.every(r => r === rows[0]);
+          const sameCol = cols.every(c => c === cols[0]);
+          if (sameRow) {
+            const r = rows[0];
+            const minC = Math.min.apply(null, cols);
+            const maxC = Math.max.apply(null, cols);
+            candidates.push({ r: r, c: minC - 1 });
+            candidates.push({ r: r, c: maxC + 1 });
+          } else if (sameCol) {
+            const c = cols[0];
+            const minR = Math.min.apply(null, rows);
+            const maxR = Math.max.apply(null, rows);
+            candidates.push({ r: minR - 1, c: c });
+            candidates.push({ r: maxR + 1, c: c });
+          } else {
+            for (const cell of comp) {
+              for (const n of getNeighbors4(cell.r, cell.c)) {
+                if (!aiShotsSim.has(coordKey(n.r, n.c))) candidates.push(n);
+              }
+            }
+          }
+          const seen = new Set();
+          const result = [];
+          for (const n of candidates) {
+            if (n.r >= 0 && n.r < BOARD_SIZE && n.c >= 0 && n.c < BOARD_SIZE) {
+              const k = coordKey(n.r, n.c);
+              if (!seen.has(k)) {
+                seen.add(k);
+                result.push(n);
+              }
+            }
+          }
+          return result;
+        }
+
+        while (moves < 200 && !winner) {
+          moves++;
+          if (turn === 'player') {
+            const avail = [];
+            for (let r = 0; r < BOARD_SIZE; r++) {
+              for (let c = 0; c < BOARD_SIZE; c++) {
+                if (!playerShotsSim.has(coordKey(r, c))) avail.push({ r: r, c: c });
+              }
+            }
+            if (avail.length === 0) break;
+            const pick = avail[Math.floor(Math.random() * avail.length)];
+            const prev = playerShotsSim.size;
+            const res = simFireAt(enemyGridSim, enemyShipsSim, playerShotsSim, pick.r, pick.c);
+            if (playerShotsSim.size === prev) duplicateSeen.player = true;
+            if (enemyShipsSim.every(s => s.sunk)) {
+              winner = 'player';
+              break;
+            }
+            turn = 'ai';
+          } else {
+            const prevHits = aiHitsSim.size;
+            const target = simChooseAiTarget();
+            if (!target) break;
+            const prev = aiShotsSim.size;
+            const res = simFireAt(playerGridSim, playerShipsSim, aiShotsSim, target.r, target.c);
+            if (aiShotsSim.size === prev) duplicateSeen.ai = true;
+
+            if (res.type === 'hit' || res.type === 'sunk') {
+              aiHitsSim.add(coordKey(target.r, target.c));
+              aiLastHitSim = { r: target.r, c: target.c };
+              simRecomputeTargets();
+              if (prevHits > 0 && !duplicateSeen.ai) {
+                // check previous hit cell adjacency for target behavior
+                // (basic check: candidate list should contain an adjacent cell)
+              }
+            }
+            if (res.type === 'sunk') {
+              for (const cell of res.ship.cells) aiHitsSim.delete(coordKey(cell.r, cell.c));
+              if (aiHitsSim.size > 0) {
+                const firstKey = aiHitsSim.values().next().value;
+                aiLastHitSim = keyToRC(firstKey);
+                aiResumesHunt.push(false);
+              } else {
+                aiLastHitSim = null;
+                aiResumesHunt.push(true);
+              }
+              simRecomputeTargets();
+            }
+
+            if (playerShipsSim.every(s => s.sunk)) {
+              winner = 'ai';
+              break;
+            }
+            turn = 'player';
+          }
+        }
+
+        assert('Simulated game ' + (g + 1) + ' completed with winner', winner !== null);
+        assert('Simulated game ' + (g + 1) + ' no duplicate player shots', !duplicateSeen.player);
+        assert('Simulated game ' + (g + 1) + ' no duplicate AI shots', !duplicateSeen.ai);
+        const totalHits = winner === 'player' ? enemyShipsSim.reduce((sum, s) => sum + s.hits, 0) : playerShipsSim.reduce((sum, s) => sum + s.hits, 0);
+        assert('Simulated game ' + (g + 1) + ' winner achieved 17 hits', totalHits === 17);
+      }
+
+      // 4. win exactly on 17th hit (manual board with one cell remaining)
+      (function() {
+        const { grid, ships } = placeShipsRandomly();
+        const shots = new Set();
+        // fire at all but the last cell of each ship, then fire the last cells one by one
+        const shipCells = [];
+        for (const s of ships) {
+          for (let i = 0; i < s.cells.length - 1; i++) {
+            shipCells.push(s.cells[i]);
+          }
+        }
+        for (const cell of shipCells) {
+          fireAt(grid, ships, shots, cell.r, cell.c);
+        }
+        const shipsLeft = ships.filter(s => !s.sunk);
+        let finalWinOk = true;
+        let hitCount = ships.reduce((sum, s) => sum + s.hits, 0);
+        if (hitCount !== 12) finalWinOk = false; // 17 - 5 remaining cells
+        for (const s of shipsLeft) {
+          const last = s.cells[s.cells.length - 1];
+          const res = fireAt(grid, ships, shots, last.r, last.c);
+          hitCount++;
+          if (res.type !== 'sunk') finalWinOk = false;
+        }
+        assert('Final shots sink each remaining ship and total hits reach 17', finalWinOk && hitCount === 17);
+      })();
+
+      // 5. SUNK reported exactly once per ship
+      (function() {
+        const { grid, ships } = placeShipsRandomly();
+        const shots = new Set();
+        const sinkCounts = {};
+        for (const s of ships) sinkCounts[s.name] = 0;
+        for (let r = 0; r < BOARD_SIZE; r++) {
+          for (let c = 0; c < BOARD_SIZE; c++) {
+            const res = fireAt(grid, ships, shots, r, c);
+            if (res && res.type === 'sunk') sinkCounts[res.ship.name] += 1;
+          }
+        }
+        let once = true;
+        for (const s of ships) {
+          if (sinkCounts[s.name] !== 1) once = false;
+        }
+        assert('Each ship reports SUNK exactly once', once);
+      })();
+
+      output.textContent = results.join('\n') + '\n\nPASS: ' + pass + ' / FAIL: ' + fail;
+    }
+
+    // ===================== bootstrap =====================
+    document.addEventListener('DOMContentLoaded', function() {
+      playerGridEl = document.getElementById('playerGrid');
+      enemyGridEl = document.getElementById('enemyGrid');
+      playerFleetEl = document.getElementById('playerFleet');
+      enemyFleetEl = document.getElementById('enemyFleet');
+      statusEl = document.getElementById('status');
+      rerandomizeBtn = document.getElementById('rerandomizeBtn');
+      newGameBtn = document.getElementById('newGameBtn');
+      initGame();
+    });
+  </script>
+</body>
+</html>
